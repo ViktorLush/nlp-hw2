@@ -1,10 +1,9 @@
-"""Seeds, paths, checkpoints and the shared configuration."""
-
+"""Configuration, reproducibility, artifact identity and device handling."""
+import copy
+import hashlib
 import json
-import math
 import os
 import random
-from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -13,229 +12,160 @@ import torch
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CONFIG_PATH = PROJECT_ROOT / "configs" / "default.yaml"
-
-
-def set_seed(seed):
-    seed = int(seed)
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        torch.mps.manual_seed(seed)
-
-
-def gpu_is_available():
-    mps = getattr(torch.backends, "mps", None)
-    return torch.cuda.is_available() or (mps is not None and mps.is_available())
-
-
-def select_device(config=None):
-    """CUDA, then Apple MPS, then CPU.
-
-    Synthetic data and the tiny stand-in stay on CPU so a wiring run does not
-    occupy the GPU. A mode with require_gpu stops when neither CUDA nor MPS exists.
-    """
-    if config is not None and (config.get("mode") == "synthetic" or config.get("encoder_kind") == "tiny"):
-        return torch.device("cpu")
-    if torch.cuda.is_available():
-        return torch.device("cuda:0")
-    mps = getattr(torch.backends, "mps", None)
-    if mps is not None and mps.is_available():
-        return torch.device("mps")
-    if config is not None and config.get("require_gpu"):
-        raise RuntimeError(
-            "This mode expects a GPU, and neither CUDA nor MPS is available. "
-            "Smoke and synthetic can run on CPU."
-        )
-    return torch.device("cpu")
-
-
-def release_cached_memory():
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        torch.mps.empty_cache()
+SCHEMA_VERSION = 'mmoe-rc-1'
 
 
 def file_sha256(path):
-    import hashlib
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
 
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+def json_ready(obj):
+    if isinstance(obj, dict):
+        return {str(k): json_ready(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_ready(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [json_ready(v) for v in sorted(obj, key=str)]
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return json_ready(obj.tolist())
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
 
 
-def json_ready(value):
-    if isinstance(value, dict):
-        return {str(key): json_ready(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [json_ready(item) for item in value]
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, (np.floating, float)):
-        value = float(value)
-        return None if not math.isfinite(value) else value
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, np.ndarray):
-        return json_ready(value.tolist())
-    return value
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(json_ready(value), sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
 def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(json_ready(value), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(json_ready(value), ensure_ascii=False, indent=2, allow_nan=False) + '\n')
+    temporary.replace(path)
 
 
-def package_versions(names):
-    found = {}
-    for name in names:
+def package_versions():
+    result = {}
+    for name in ('torch', 'transformers', 'tokenizers', 'huggingface-hub', 'numpy', 'pandas', 'scipy', 'scikit-learn', 'catboost', 'pyyaml'):
         try:
-            found[name] = version(name)
+            result[name] = version(name)
         except PackageNotFoundError:
-            found[name] = None
-    return found
+            result[name] = None
+    return result
 
 
-def _pick(overlay, section, key):
-    if key in overlay:
-        return overlay[key]
-    if key in section:
-        return section[key]
-    raise KeyError(key)
+def load_config(mode=None, work_root=None, device=None, config_path=None):
+    config = yaml.safe_load(Path(config_path or PROJECT_ROOT / 'configs/final.yaml').read_text())
+    config['mode'] = mode or os.getenv('DIMASR_MODE') or config['mode']
+    config['device'] = device or os.getenv('DIMASR_DEVICE') or config['device']
+    config['paths']['official_repo'] = str((PROJECT_ROOT / os.getenv('DIMASR_DATA_ROOT', config['paths']['official_repo'])).resolve())
+    config['paths']['work_root'] = str((PROJECT_ROOT / (work_root or os.getenv('DIMASR_WORK_ROOT') or config['paths']['work_root'])).resolve())
+    if config['mode'] not in ('smoke', 'full'):
+        raise ValueError('Use smoke (real mmBERT-base subset) or full. Test doubles exist only in tests.')
+    if config['mode'] == 'smoke':
+        for stage in config['training']['stages'].values():
+            stage.update(epochs=1, patience=None, effective_batch=8)
+        config['correction'].update(iterations=config['smoke']['correction_iterations'], folds=config['smoke']['correction_folds'])
+    validate_config(config)
+    return copy.deepcopy(config)
 
 
-def load_config(mode=None, work_root=None, config_path=None):
-    """Load configs/default.yaml and apply one mode overlay.
-
-    An explicit `mode` wins, then the DIMASR_MODE environment variable, then
-    the file. The returned dict is the only configuration the experiment reads.
-    """
-    path = Path(config_path) if config_path else CONFIG_PATH
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    chosen = mode or os.environ.get("DIMASR_MODE") or raw["mode"]
-    if chosen not in raw["modes"]:
-        known = ", ".join(raw["modes"])
-        raise ValueError(f"Unknown mode {chosen!r}. Expected one of: {known}.")
-    overlay = dict(raw["modes"][chosen])
-    training = raw["training"]
-    features = raw["features"]
-    correction = raw["correction"]
-    finetune = raw["finetune"]
-    oof = raw["oof"]
-    consistency = raw["consistency"]
-
-    if work_root:
-        root = Path(work_root)
-    elif os.environ.get("DIMASR_WORK_ROOT"):
-        root = Path(os.environ["DIMASR_WORK_ROOT"])
-    elif Path("/kaggle/working").is_dir():
-        root = Path("/kaggle/working/dimasr_runs")
-    else:
-        root = Path(raw["paths"]["work_root"])
-    if not root.is_absolute():
-        root = PROJECT_ROOT / root
-
-    config = {
-        "mode": chosen,
-        "project_root": PROJECT_ROOT,
-        "config_path": path,
-        "work_root": root,
-        "official_repo": PROJECT_ROOT / raw["paths"]["official_repo"],
-        "pins": dict(raw["pins"]),
-        "data_contract": dict(raw["data_contract"]),
-        "epochs": int(_pick(overlay, training, "epochs")),
-        "seeds": tuple(int(seed) for seed in _pick(overlay, training, "seeds")),
-        "batch_size": int(_pick(overlay, training, "batch_size")),
-        "patience": int(_pick(overlay, training, "patience")),
-        "min_delta": float(_pick(overlay, training, "min_delta")),
-        "head_lr": float(_pick(overlay, training, "head_lr")),
-        "logsigma_lr": float(_pick(overlay, training, "logsigma_lr")),
-        "weight_decay": float(_pick(overlay, training, "weight_decay")),
-        "warmup_ratio": float(_pick(overlay, training, "warmup_ratio")),
-        "max_grad_norm": float(_pick(overlay, training, "max_grad_norm")),
-        "alpha": float(training["alpha"]),
-        "tie_delta": float(training["tie_delta"]),
-        "heads": tuple(_pick(overlay, training, "heads")),
-        "max_length": int(_pick(overlay, features, "max_length")),
-        "compare_length": int(features["compare_length"]),
-        "eval_batch": int(_pick(overlay, features, "eval_batch")),
-        "pooling": features["pooling"],
-        "precision": features["precision"],
-        "dataset_dim": int(features["dataset_dim"]),
-        "consistency_lambda": float(consistency["lambda"]),
-        "triplets_per_step": int(consistency["triplets_per_step"]),
-        "oof_folds": int(overlay.get("oof_folds", oof["folds"])),
-        "oof_epochs": int(overlay.get("oof_epochs", oof["epochs"])),
-        "oof_seed": int(oof["seed"]),
-        "encoder_kind": overlay["encoder_kind"],
-        "finetune_encoder": overlay["finetune_encoder"],
-        "benchmark_hidden": int(overlay["benchmark_hidden"]),
-        "finetune_hidden": int(overlay["finetune_hidden"]),
-        "records_per_dataset": overlay.get("records_per_dataset"),
-        "export_submission": bool(overlay["export_submission"]),
-        "require_gpu": bool(overlay["require_gpu"]),
-        "correction": {
-            "eta": tuple(float(value) for value in correction["eta"]),
-            "shrink": float(correction["shrink"]),
-            "ridge_alpha": float(correction["ridge_alpha"]),
-            "forest_trees": int(correction["forest_trees"]),
-            "forest_depth": int(correction["forest_depth"]),
-            "forest_min_leaf": int(correction["forest_min_leaf"]),
-            "catboost_iterations": int(_pick(overlay, correction, "catboost_iterations")),
-            "catboost_depth": int(correction["catboost_depth"]),
-            "catboost_lr": float(correction["catboost_lr"]),
-            "catboost_l2": float(correction["catboost_l2"]),
-            "early_stopping_rounds": int(correction["early_stopping_rounds"]),
-            "thread_count": int(correction["thread_count"]),
-            "seed": int(correction["seed"]),
-        },
-        "finetune": {
-            "warmup_epochs": int(overlay.get("finetune_warmup_epochs", finetune["warmup_epochs"])),
-            "warmup_patience": int(finetune["warmup_patience"]),
-            "warmup_head_lr": float(finetune["warmup_head_lr"]),
-            "joint_epochs": int(overlay.get("finetune_joint_epochs", finetune["joint_epochs"])),
-            "joint_patience": int(finetune["joint_patience"]),
-            "encoder_lr": float(finetune["encoder_lr"]),
-            "head_lr": float(finetune["head_lr"]),
-            "logsigma_lr": float(finetune["logsigma_lr"]),
-            "micro_batch": int(overlay.get("finetune_micro_batch", finetune["micro_batch"])),
-            "grad_accum": int(finetune["grad_accum"]),
-            "eval_batch": int(finetune["eval_batch"]),
-            "refinement": bool(finetune["refinement"]),
-            "refinement_epochs": int(finetune["refinement_epochs"]),
-            "refinement_patience": int(finetune["refinement_patience"]),
-            "refinement_head_lr": float(finetune["refinement_head_lr"]),
-            "holdout_fold": finetune["holdout_fold"],
-        },
-    }
-    return config
+def validate_config(config):
+    if config['model']['name'] != 'jhu-clsp/mmBERT-base' or config['model']['hidden_size'] != 768:
+        raise ValueError('The final architecture requires mmBERT-base with hidden size 768.')
+    if tuple(config['training']['seeds']) != (42, 123):
+        raise ValueError('Both independent seeds 42 and 123 are required.')
+    if config['precision'] not in ('fp32', 'fp16'):
+        raise ValueError('Supported precision: fp32 or CUDA fp16.')
+    if config['training']['micro_batch'] < 1 or config['training']['eval_batch'] < 1:
+        raise ValueError('Batch sizes must be positive.')
+    for name, stage in config['training']['stages'].items():
+        if stage['epochs'] < 1 or stage['effective_batch'] < config['training']['micro_batch']:
+            raise ValueError(f'Invalid stage {name} batch or epoch budget.')
+    fractions = config['partition']['fractions']
+    if len(fractions) != 3 or min(fractions) <= 0 or not np.isclose(sum(fractions), 1):
+        raise ValueError('Expected three positive partition fractions summing to one.')
+    if config['correction']['folds'] < 2 or config['correction']['iterations'] < 1:
+        raise ValueError('Correction requires at least two folds and one iteration.')
+    if 0 not in config['correction']['eta_grid']:
+        raise ValueError('Correction must include eta zero.')
 
 
-def zip_analysis(run_dir):
-    """Pack the small tables and figures. Checkpoints and feature caches stay out."""
-    import zipfile
+def select_device(config):
+    name = config['device']
+    mps = hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()
+    if name == 'auto':
+        name = 'cuda' if torch.cuda.is_available() else ('mps' if mps else 'cpu')
+    device = torch.device(name)
+    if device.type not in ('cpu', 'mps', 'cuda'):
+        raise ValueError(f'Unsupported device {device}')
+    if device.type == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but unavailable.')
+    if device.type == 'mps' and not mps:
+        raise RuntimeError('MPS requested but unavailable.')
+    if config['precision'] == 'fp16' and device.type != 'cuda':
+        raise ValueError('FP16 requires CUDA; select fp32 for MPS/CPU.')
+    return device
 
-    run_dir = Path(run_dir)
-    destination = run_dir / "analysis_bundle.zip"
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(run_dir.rglob("*")):
-            if not path.is_file() or path == destination:
-                continue
-            if path.suffix.lower() not in {".csv", ".json", ".png"}:
-                continue
-            if "features" in path.parts:
-                continue
-            archive.write(path, path.relative_to(run_dir).as_posix())
-    return destination
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        torch.mps.manual_seed(seed)
+    if torch.backends.cudnn.is_available():
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
 
 
-def create_run_dir(config):
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%f")
-    run_dir = Path(config["work_root"]) / f"mmbert_{config['mode']}_{stamp}"
-    run_dir.mkdir(parents=True, exist_ok=False)
-    config = dict(config)
-    config["run_dir"] = run_dir
-    return config
+def rng_state():
+    result = {'python': random.getstate(), 'numpy': np.random.get_state(), 'torch': torch.get_rng_state()}
+    if torch.cuda.is_available():
+        result['cuda'] = torch.cuda.get_rng_state_all()
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        result['mps'] = torch.mps.get_rng_state()
+    return result
+
+
+def restore_rng(state):
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'].cpu())
+    if 'cuda' in state:
+        torch.cuda.set_rng_state_all([x.cpu() for x in state['cuda']])
+    if 'mps' in state:
+        torch.mps.set_rng_state(state['mps'].cpu())
+
+
+def atomic_torch_save(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def module_digest(module):
+    digest = hashlib.sha256()
+    for name, tensor in module.state_dict().items():
+        array = tensor.detach().cpu().contiguous().numpy()
+        digest.update(name.encode())
+        digest.update(memoryview(array).cast('B'))
+    return digest.hexdigest()
+
+
+def run_identity(config, data):
+    return fingerprint({'schema': SCHEMA_VERSION, 'config': config, 'data': data['provenance'],
+                        'partition': data['partition_fingerprint'], 'versions': package_versions(),
+                        'device': str(select_device(config)),
+                        'code': {p.name: file_sha256(p) for p in sorted((PROJECT_ROOT / 'src').glob('*.py'))}})

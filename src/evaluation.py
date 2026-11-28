@@ -1,42 +1,12 @@
-"""Official-contract metrics. Selection uses the macro VA RMSE, not flattened coordinate RMSE."""
-
+"""Official Subtask 1 metrics (two-dimensional VA distance, macro over datasets)."""
 import ast
 import math
 import re
 import subprocess
 import sys
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
-
-from src.data import DATASET_ORDER, VA_HIGH, VA_LOW, parse_va, read_jsonl
-
-PREDICTION_COLUMNS = (
-    "split",
-    "row_key",
-    "dataset",
-    "language",
-    "domain",
-    "sample_id",
-    "source_index",
-    "aspect",
-    "group_id",
-    "fold",
-    "head",
-    "seed",
-    "gold_v",
-    "gold_a",
-    "pred_v_raw",
-    "pred_a_raw",
-    "residual_v",
-    "residual_a",
-    "cache_fingerprint",
-)
-TEST_PREDICTION_COLUMNS = tuple(
-    column for column in PREDICTION_COLUMNS if column not in {"gold_v", "gold_a", "residual_v", "residual_a"}
-)
-
+from src.data import DATASET_ORDER, VA_HIGH, VA_LOW
 
 def format_va(valence, arousal):
     valence = float(valence)
@@ -66,64 +36,6 @@ def safe_pearson(left, right):
     if not math.isfinite(value):
         return float("nan"), "non-finite correlation"
     return value, ""
-
-
-def metric_row_from_contract(name, contract):
-    pearson_v, note_v = safe_pearson(contract["pred_v"], contract["gold_v"])
-    pearson_a, note_a = safe_pearson(contract["pred_a"], contract["gold_a"])
-    gold_v = np.asarray(contract["gold_v"])
-    gold_a = np.asarray(contract["gold_a"])
-    pred_v = np.asarray(contract["pred_v"])
-    pred_a = np.asarray(contract["pred_a"])
-    return {
-        "dataset": name,
-        "rmse_va": contract["rmse_va"],
-        "flattened_coordinate_rmse": contract["flattened_coordinate_rmse"],
-        "rmse_v": float(np.sqrt(np.mean((pred_v - gold_v) ** 2))),
-        "rmse_a": float(np.sqrt(np.mean((pred_a - gold_a) ** 2))),
-        "mae_v": float(np.mean(np.abs(pred_v - gold_v))),
-        "mae_a": float(np.mean(np.abs(pred_a - gold_a))),
-        "signed_error_v": float(np.mean(pred_v - gold_v)),
-        "signed_error_a": float(np.mean(pred_a - gold_a)),
-        "pearson_v": pearson_v,
-        "pearson_a": pearson_a,
-        "pearson_v_note": note_v,
-        "pearson_a_note": note_a,
-        "ccc_v": _concordance(pred_v, gold_v),
-        "ccc_a": _concordance(pred_a, gold_a),
-        "gold_mean_v": float(np.mean(gold_v)),
-        "gold_std_v": float(np.std(gold_v)),
-        "pred_mean_v": float(np.mean(pred_v)),
-        "pred_std_v": float(np.std(pred_v)),
-        "std_ratio_v": _std_ratio(pred_v, gold_v),
-        "gold_mean_a": float(np.mean(gold_a)),
-        "gold_std_a": float(np.std(gold_a)),
-        "pred_mean_a": float(np.mean(pred_a)),
-        "pred_std_a": float(np.std(pred_a)),
-        "std_ratio_a": _std_ratio(pred_a, gold_a),
-        "instances": contract["instances"],
-    }
-
-
-def _concordance(pred, gold):
-    pred = np.asarray(pred, dtype=np.float64)
-    gold = np.asarray(gold, dtype=np.float64)
-    if len(pred) < 2:
-        return float("nan")
-    pred_mean, gold_mean = float(np.mean(pred)), float(np.mean(gold))
-    pred_var, gold_var = float(np.mean((pred - pred_mean) ** 2)), float(np.mean((gold - gold_mean) ** 2))
-    covariance = float(np.mean((pred - pred_mean) * (gold - gold_mean)))
-    denominator = pred_var + gold_var + (pred_mean - gold_mean) ** 2
-    if denominator < 1e-8:
-        return float("nan")
-    return 2.0 * covariance / denominator
-
-
-def _std_ratio(pred, gold):
-    gold_std = float(np.std(gold))
-    if gold_std == 0.0:
-        return float("nan")
-    return float(np.std(pred) / gold_std)
 
 
 def score_rows(rows, predictions):
@@ -164,72 +76,6 @@ def score_rows(rows, predictions):
     return pd.DataFrame(result), float(np.mean([row["rmse_va"] for row in result]))
 
 
-def prediction_frame(rows, predictions, head, seed, fingerprint, folds=None, include_gold=None):
-    predictions = np.asarray(predictions, dtype=np.float64)
-    if predictions.shape != (len(rows), 2) or not np.isfinite(predictions).all():
-        raise RuntimeError("Cannot build a prediction frame from non-finite or misaligned predictions.")
-    if any(row["split"] == "test" and (row["valence"] is not None or row["arousal"] is not None) for row in rows):
-        raise RuntimeError("Test rows reached the prediction frame with gold labels attached.")
-    if include_gold is None:
-        include_gold = rows[0]["split"] != "test"
-    fold_of = {}
-    group_of = {}
-    if folds is not None:
-        fold_of = dict(zip(folds["row_key"], folds["fold"]))
-        group_of = dict(zip(folds["row_key"], folds["group"]))
-    records = []
-    for row, prediction in zip(rows, predictions):
-        item = {
-            "split": row["split"],
-            "row_key": row["row_key"],
-            "dataset": row["dataset"],
-            "language": row["language"],
-            "domain": row["domain"],
-            "sample_id": row["sample_id"],
-            "source_index": int(row["source_index"]),
-            "aspect": row["aspect"],
-            "group_id": int(group_of.get(row["row_key"], -1)),
-            "fold": int(fold_of.get(row["row_key"], -1)),
-            "head": head,
-            "seed": int(seed),
-            "pred_v_raw": float(prediction[0]),
-            "pred_a_raw": float(prediction[1]),
-            "cache_fingerprint": fingerprint,
-        }
-        if include_gold:
-            item["gold_v"] = float(row["valence"])
-            item["gold_a"] = float(row["arousal"])
-            item["residual_v"] = item["gold_v"] - item["pred_v_raw"]
-            item["residual_a"] = item["gold_a"] - item["pred_a_raw"]
-        records.append(item)
-    frame = pd.DataFrame(records)
-    expected = PREDICTION_COLUMNS if include_gold else TEST_PREDICTION_COLUMNS
-    return frame.loc[:, list(expected)]
-
-
-def rows_for_scoring(frame):
-    rows = []
-    for record in frame.to_dict("records"):
-        rows.append(
-            {
-                "split": record["split"],
-                "dataset": record["dataset"],
-                "sample_id": str(record["sample_id"]),
-                "aspect": record["aspect"],
-                "source_index": int(record["source_index"]),
-                "valence": float(record["gold_v"]),
-                "arousal": float(record["gold_a"]),
-                "row_key": record["row_key"],
-            }
-        )
-    return rows
-
-
-def score_frame(frame, prediction_columns=("pred_v_raw", "pred_a_raw")):
-    predictions = frame.loc[:, list(prediction_columns)].to_numpy(dtype=float)
-    return score_rows(rows_for_scoring(frame), predictions)
-
-
 def parse_official_stdout(output):
     match = re.search(r"Final Results:\s*(\{.*\})", output)
     if not match:
@@ -255,121 +101,18 @@ def run_official_evaluator(evaluator, gold_path, prediction_path, normalize=Fals
     return parse_official_stdout(output), output
 
 
-def read_prediction_map(path):
-    mapping = {}
-    for record in read_jsonl(path):
-        aspects = {}
-        for item in record["Aspect_VA"]:
-            aspects[item["Aspect"].lower()] = item["VA"]
-        mapping[record["ID"]] = aspects
-    return mapping
 
 
-def local_official_contract_rmse(gold_path, prediction_path):
-    predictions = read_prediction_map(prediction_path)
-    squared, gold_v, gold_a, pred_v, pred_a = [], [], [], [], []
-    for record in read_jsonl(gold_path):
-        if record["ID"] not in predictions:
-            raise RuntimeError(f"Missing prediction record {record['ID']}")
-        pred_aspects = predictions[record["ID"]]
-        for item in record["Aspect_VA"]:
-            key = item["Aspect"].lower()
-            if key not in pred_aspects:
-                raise RuntimeError(f"Missing prediction aspect {item['Aspect']!r} for {record['ID']}")
-            gv, ga = parse_va(item["VA"], record["ID"])
-            pv, pa = parse_va(pred_aspects[key], record["ID"])
-            squared.append((pv - gv) ** 2 + (pa - ga) ** 2)
-            gold_v.append(gv)
-            gold_a.append(ga)
-            pred_v.append(pv)
-            pred_a.append(pa)
-    if not squared:
-        raise RuntimeError(f"No gold aspects in {gold_path}")
-    return {
-        "rmse_va": math.sqrt(sum(squared) / len(squared)),
-        "flattened_coordinate_rmse": math.sqrt(sum(squared) / (2 * len(squared))),
-        "instances": len(squared),
-        "gold_v": gold_v,
-        "gold_a": gold_a,
-        "pred_v": pred_v,
-        "pred_a": pred_a,
-    }
 
 
-def score_prediction_dir(bundles, prediction_dir, evaluator, split="dev"):
-    if split != "dev":
-        raise RuntimeError("Official scoring is only called for the development split.")
-    rows = []
-    prediction_dir = Path(prediction_dir)
-    for key in DATASET_ORDER:
-        bundle = bundles[split][key]
-        prediction_path = prediction_dir / f"pred_{key}.jsonl"
-        official, official_log = run_official_evaluator(evaluator, bundle["source_path"], prediction_path)
-        local = local_official_contract_rmse(bundle["source_path"], prediction_path)
-        if abs(local["rmse_va"] - official["RMSE_VA"]) > 1e-6:
-            raise RuntimeError(f"{key}: local RMSE {local['rmse_va']} != official RMSE {official['RMSE_VA']}")
-        row = metric_row_from_contract(key, local)
-        row["official_rmse_va"] = official["RMSE_VA"]
-        row["official_pcc_v"] = official.get("PCC_V", float("nan"))
-        row["official_pcc_a"] = official.get("PCC_A", float("nan"))
-        row["language"] = bundle["language"]
-        row["domain"] = bundle["domain"]
-        (prediction_dir / f"{key}_evaluator.txt").write_text(official_log, encoding="utf-8")
-        rows.append(row)
-    return rows, float(np.mean([row["official_rmse_va"] for row in rows]))
 
 
-def build_dev_detail(frame):
-    detail = frame.copy()
-    rounded = [format_va(row.pred_v_raw, row.pred_a_raw)[0] for row in detail.itertuples()]
-    detail["pred_v_rounded"] = [float(text.split("#")[0]) for text in rounded]
-    detail["pred_a_rounded"] = [float(text.split("#")[1]) for text in rounded]
-    detail["squared_error"] = (detail["pred_v_rounded"] - detail["gold_v"]) ** 2 + (
-        detail["pred_a_rounded"] - detail["gold_a"]
-    ) ** 2
-    detail["signed_v"] = detail["pred_v_rounded"] - detail["gold_v"]
-    detail["signed_a"] = detail["pred_a_rounded"] - detail["gold_a"]
-    return detail
 
-
-def evaluate_models(results, data=None):
-    """Score the saved development predictions again and write the comparison tables."""
-    frame = results["dev_predictions"]
-    per_dataset = []
-    checked = []
-    recorded = {(int(row["seed"]), row["head"]): float(row["best_macro"]) for row in results["records"]}
-    for (head, seed), part in frame.groupby(["head", "seed"], sort=False):
-        table, macro = score_frame(part)
-        expected = recorded[(int(seed), head)]
-        if abs(float(macro) - expected) > 1e-5:
-            raise RuntimeError(f"{head} seed {seed} frame score {macro} does not match the training score {expected}.")
-        table.insert(0, "seed", int(seed))
-        table.insert(0, "head", head)
-        per_dataset.append(table)
-        checked.append({"head": head, "seed": int(seed), "macro_rmse": float(macro)})
-    per_dataset = pd.concat(per_dataset, ignore_index=True)
-    results["per_dataset"] = per_dataset
-    run_dir = Path(results["run_dir"])
-    per_dataset.to_csv(run_dir / "per_dataset_metrics.csv", index=False)
-    results["comparison"].to_csv(run_dir / "head_comparison.csv", index=False)
-    detail = build_dev_detail(frame[frame["head"] == results["selected"][0]])
-    detail.to_csv(run_dir / "dev_prediction_detail.csv", index=False)
-    detail.nlargest(20, "squared_error").to_csv(run_dir / "high_error_examples.csv", index=False)
-    results["detail"] = detail
-    results["checked_macros"] = pd.DataFrame(checked)
-    if data is not None and data["config"]["mode"] == "full" and data.get("evaluator_path"):
-        from src.submission import export_split
-
-        head = results["selected"][0]
-        seed = int(results["config"]["seeds"][0])
-        part = frame[(frame["head"] == head) & (frame["seed"] == seed)]
-        official_dir = run_dir / "official_dev" / head
-        export_split(data, part, official_dir, split="dev")
-        rows, macro = score_prediction_dir(data["bundles"], official_dir, data["evaluator_path"])
-        pd.DataFrame(rows).to_csv(official_dir / "official_metrics.csv", index=False)
-        results["official_dev_macro"] = macro
-    else:
-        results["official_dev_macro"] = None
-    print(results["comparison"].to_string(index=False))
-    print("Selected heads:", results["selected"])
-    return results
+def metric_row_from_contract(name, contract):
+    gv, ga = np.asarray(contract['gold_v']), np.asarray(contract['gold_a'])
+    pv, pa = np.asarray(contract['pred_v']), np.asarray(contract['pred_a'])
+    cv, _ = safe_pearson(pv, gv)
+    ca, _ = safe_pearson(pa, ga)
+    return {'dataset': name, 'rmse_va': contract['rmse_va'], 'instances': contract['instances'],
+            'rmse_v': float(np.sqrt(np.mean((pv-gv)**2))), 'rmse_a': float(np.sqrt(np.mean((pa-ga)**2))),
+            'pearson_v': cv if math.isfinite(cv) else None, 'pearson_a': ca if math.isfinite(ca) else None}

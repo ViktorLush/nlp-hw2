@@ -1,88 +1,83 @@
+import json
 import numpy as np
-import pandas as pd
+import pytest
 
-from src.correction import holdout_groups, run_correction, select_eta
-from src.data import DATASET_ORDER
-from src.utils import load_config
-
-
-def _frame(per_dataset=4, seed=0, bias=0.0):
-    generator = np.random.default_rng(seed)
-    rows = []
-    for dataset in DATASET_ORDER:
-        language, domain = dataset.split("_", 1)
-        for index in range(per_dataset):
-            pred = generator.uniform(3.0, 7.0, size=2)
-            gold = np.clip(pred + bias + generator.normal(scale=0.2, size=2), 1.0, 9.0)
-            rows.append(
-                {
-                    "split": "train",
-                    "row_key": f"{dataset}-{index}",
-                    "dataset": dataset,
-                    "language": language,
-                    "domain": domain,
-                    "sample_id": f"{dataset}-{index}",
-                    "source_index": index,
-                    "aspect": f"aspect-{index}",
-                    "group_id": f"{dataset}-{index}",
-                    "fold": index % 2,
-                    "head": "H1",
-                    "seed": 42,
-                    "gold_v": float(gold[0]),
-                    "gold_a": float(gold[1]),
-                    "pred_v_raw": float(pred[0]),
-                    "pred_a_raw": float(pred[1]),
-                    "residual_v": float(gold[0] - pred[0]),
-                    "residual_a": float(gold[1] - pred[1]),
-                    "cache_fingerprint": "toy",
-                    "char_len": 20 + index,
-                    "word_len": 4,
-                    "token_count": 8,
-                    "aspect_token_count": 1,
-                    "sentence_token_count": 6,
-                    "fragmentation": 1.2,
-                    "aspect_occurrences": 1,
-                    "punctuation": index % 2,
-                    "aspects_in_record": 1,
-                    "truncated": 0,
-                }
-            )
-    return pd.DataFrame(rows)
+from conftest import fixture_rows
+from src.correction import (BASIC,CATEGORICAL,Design,apply_corrector,apply_eta,calibrate,
+    feature_bundle,fit_models,fit_weights,load_corrector,save_corrector,select_eta,take)
+from src.encoder import tokenize_rows
+from src.utils import fingerprint
 
 
-def test_harmful_shift_keeps_eta_zero():
-    frame = _frame(per_dataset=1)
-    frame[["pred_v_raw", "pred_a_raw"]] = 5.0
-    frame[["gold_v", "gold_a"]] = 5.0
-    eta, score, base = select_eta(frame, np.full((len(frame), 2), 3.0), (0.0, 0.25, 0.5, 0.75, 1.0))
-    assert eta == 0.0
-    assert score == base
+def make_features(rows,tokenizer):
+    rng=np.random.default_rng(42)
+    raw=np.array([[r['valence']-.4,r['arousal']+.2] for r in rows])
+    infer={'row_keys':[r['row_key'] for r in rows],'raw':raw,
+           'contextual':rng.normal(size=(len(rows),48)).astype(np.float32),
+           'gates_v':np.full((len(rows),8),.125),'gates_a':np.full((len(rows),8),.125)}
+    bundle=feature_bundle(rows,infer,tokenize_rows(rows,tokenizer),'checkpoint')
+    return bundle
 
 
-def test_holdout_keeps_every_dataset_on_both_sides():
-    frame = _frame()
-    chosen = holdout_groups(frame)
-    valid = frame[frame["group_id"].isin(chosen)]
-    train = frame[~frame["group_id"].isin(chosen)]
-    assert set(train["group_id"]).isdisjoint(chosen)
-    assert set(valid["dataset"]) == set(DATASET_ORDER)
-    assert set(train["dataset"]) == set(DATASET_ORDER)
+def test_eta_sign_independent_axes_and_zero_equivalence():
+    rows=fixture_rows(3)
+    gold=np.array([[r['valence'],r['arousal']] for r in rows])
+    raw=gold+np.array([.5,-.5])
+    residual=gold-raw
+    eta,score=select_eta(rows,raw,residual,[0,.25,.5,.75,1])
+    assert eta==(1.,1.) and score==0
+    assert np.array_equal(apply_eta(raw,np.ones_like(raw),[0,0]),raw)
+    eta,_=select_eta(rows,raw,np.column_stack((residual[:,0],-residual[:,1])),[0,1])
+    assert eta==(1.,0.)
 
 
-def test_correction_fits_and_discards_a_useless_model(tmp_path):
-    config = load_config(mode="synthetic", work_root=tmp_path)
-    config["run_dir"] = tmp_path / "run"
-    config["run_dir"].mkdir()
-    frame = _frame(bias=0.0)
-    # Predictions already match a noisy gold. A large constant shift is harmful,
-    # and the fit is allowed to keep eta 0.
-    result = run_correction(frame, config)
-    report = result["report"]
-    assert {"bias", "ridge_CB1", "forest_CB1", "catboost_CB1"} <= set(report["corrector"])
-    for row in report.itertuples():
-        if row.status == "not_installed":
-            continue
-        if row.eta == 0:
-            assert row.status == "fallback_raw"
-        else:
-            assert row.improved and row.holdout_rmse < row.raw_rmse
+def test_feature_allowlist_row_order_and_fold_local_pca(tokenizer):
+    rows=fixture_rows(4)
+    bundle=make_features(rows,tokenizer)
+    assert not set(bundle['frame']) & {'row_key','sample_id','source_index','valence','arousal','fold','group','category','opinion'}
+    fit,held=np.arange(30),np.arange(30,40)
+    design=Design('F3',32).fit(take(bundle,fit))
+    assert design.pca.n_components_==29
+    assert set(design.fit_row_keys).isdisjoint(take(bundle,held)['row_keys'])
+    shifted=take(bundle,held); shifted['contextual'][:]=1e6
+    before=design.pca.mean_.copy(); design.transform(shifted)
+    np.testing.assert_array_equal(design.pca.mean_,before)
+    bad={**bundle,'frame':bundle['frame'].assign(forbidden_gold=1)}
+    with pytest.raises(RuntimeError,match='schema'):
+        design.transform(bad)
+
+
+def test_actual_catboost_serialization_and_checkpoint_binding(tokenizer,config,tmp_path):
+    rows=fixture_rows(4); bundle=make_features(rows,tokenizer)
+    target=np.tile([.4,-.2],(len(rows),1))
+    payload=fit_models(bundle,target,'F3',True,config['correction'],42,[3,3])
+    payload.update(checkpoint='checkpoint',eta=[.5,1.],seed=42)
+    expected=apply_corrector(payload,bundle,rows)
+    save_corrector(tmp_path,payload)
+    loaded=load_corrector(tmp_path,'checkpoint')
+    np.testing.assert_allclose(apply_corrector(loaded,bundle,rows),expected,rtol=0,atol=1e-8)
+    assert loaded['schema']['pca_components']==32
+    with pytest.raises(RuntimeError,match='different neural'):
+        load_corrector(tmp_path,'other')
+    weights,lookup=fit_weights(bundle['frame']['dataset'],True)
+    assert weights.mean()==pytest.approx(1)
+    for dataset in bundle['frame']['dataset'].unique():
+        assert weights[bundle['frame']['dataset']==dataset].sum()==pytest.approx(4)
+
+
+def test_grouped_calibration_cv_and_inner_pca_are_disjoint(tokenizer,config,tmp_path):
+    rows=fixture_rows(12); bundle=make_features(rows,tokenizer)
+    result=calibrate(rows,bundle,config,42,tmp_path)
+    report=json.loads((tmp_path/'selection.json').read_text())
+    assert {r['candidate'] for r in report['candidates']}=={'raw','bias','F1_natural','F1_balanced','F2_natural','F2_balanced','F3_natural','F3_balanced'}
+    for fold in report['folds']:
+        held=set(fold['outer_held'])
+        assert held.isdisjoint(fold['fit'])
+        if not fold['fixed_schedule']:
+            assert set(fold['inner_fit']).isdisjoint(fold['inner_valid'])
+            assert held.isdisjoint(fold['inner_fit']) and held.isdisjoint(fold['inner_valid'])
+        for key,fit in fold['pca'].items():
+            keys=fit if isinstance(fit,list) else fit['fit_row_keys']
+            assert held.isdisjoint(keys)
+    assert report['chosen']['macro_rmse']<=report['candidates'][0]['macro_rmse']
+    assert result['checkpoint']=='checkpoint'

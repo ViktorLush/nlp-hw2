@@ -1,3 +1,1 @@
-"""DimASR experiments on a frozen mmBERT encoder and five regression heads."""
-
-__version__ = "0.1.0"
+"""Final DimASR MMoE-RC pipeline. Imports perform no work or downloads."""

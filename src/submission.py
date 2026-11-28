@@ -1,15 +1,11 @@
-"""Official submission files. A non-full run cannot write the competition ZIP."""
-
+"""Strict official JSONL and archive contract; smoke never emits a competition ZIP."""
 import json
 import re
 import zipfile
 from pathlib import Path
-
 import numpy as np
-
-from src.data import DATASET_ORDER, EXPECTED_TEST_ASPECTS, EXPECTED_TEST_RECORDS, VA_HIGH, VA_LOW, parse_va, read_jsonl
+from src.data import DATASET_ORDER, VA_HIGH, VA_LOW, parse_va, read_jsonl
 from src.evaluation import format_va
-
 
 def write_jsonl(path, records):
     path = Path(path)
@@ -90,56 +86,97 @@ def validate_export_directory(bundles, prediction_dir, split):
     return checked
 
 
-def write_submission_zip(prediction_dir, checked, zip_path):
-    zip_path = Path(zip_path)
-    temporary = zip_path.with_suffix(zip_path.suffix + ".tmp")
-    expected = [f"subtask_1/{item['file']}" for item in checked]
-    with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for item, arcname in zip(checked, expected):
-            archive.write(Path(prediction_dir) / item["file"], arcname=arcname)
-    temporary.replace(zip_path)
-    with zipfile.ZipFile(zip_path) as archive:
-        names = archive.namelist()
-    if names != expected:
-        raise RuntimeError(f"ZIP entries {names} do not match {expected}")
-    return zip_path
+
+def bundles_for_rows(rows):
+    """Build export identities in source order, preserving every original aspect spelling."""
+    bundles = {}
+    for dataset in DATASET_ORDER:
+        selected = [dict(r) for r in rows if r['dataset'] == dataset]
+        if not selected:
+            raise RuntimeError(f'Export is missing {dataset}.')
+        records = []
+        by_id = {}
+        for row in selected:
+            if row['sample_id'] not in by_id:
+                by_id[row['sample_id']] = len(records)
+                records.append({'sample_id': row['sample_id'], 'text': row['text'], 'aspects': []})
+            row['record_index'] = by_id[row['sample_id']]
+            record = records[row['record_index']]
+            row['aspect_index'] = len(record['aspects'])
+            record['aspects'].append(row['aspect'])
+        bundles[dataset] = {'dataset': dataset, 'records': records, 'instances': selected}
+    return bundles
 
 
-def _aligned_predictions(frame, rows):
-    by_key = {
-        row.row_key: (row.pred_v_raw, row.pred_a_raw)
-        for row in frame.itertuples(index=False)
-    }
-    expected = [row["row_key"] for row in rows]
-    if set(by_key) != set(expected) or frame["row_key"].duplicated().any():
-        raise RuntimeError("Submission predictions do not match the split row keys.")
-    return np.array([by_key[key] for key in expected], dtype=float)
-
-
-def export_split(data, frame, directory, split):
-    rows = data["rows"][split]
-    if split not in {"dev", "test"}:
-        raise ValueError("Export supports dev and test only.")
-    predictions = _aligned_predictions(frame, rows)
+def export_predictions(rows, predictions, row_keys, directory):
+    if row_keys != [r['row_key'] for r in rows] or len(set(row_keys)) != len(rows):
+        raise RuntimeError('Prediction rows are not aligned or unique.')
+    predictions = np.asarray(predictions)
+    if predictions.shape != (len(rows), 2) or not np.isfinite(predictions).all():
+        raise RuntimeError('Expected finite N by 2 predictions.')
+    if np.any((predictions < 1) | (predictions > 9)):
+        raise RuntimeError('Export predictions must already be in [1,9].')
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=False)
-    datasets = np.array([row["dataset"] for row in rows])
-    for key in DATASET_ORDER:
-        write_bundle_predictions(data["bundles"][split][key], predictions[datasets == key], directory / f"pred_{key}.jsonl")
-    return validate_export_directory(data["bundles"], directory, split)
+    directory.mkdir(parents=True, exist_ok=True)
+    bundles = bundles_for_rows(rows)
+    datasets = np.array([r['dataset'] for r in rows])
+    for name in DATASET_ORDER:
+        write_bundle_predictions(bundles[name], predictions[datasets == name], directory / f'pred_{name}.jsonl')
+    checked = validate_export_directory({'export': bundles}, directory, 'export')
+    return bundles, checked
 
 
-def make_submission(frame, data, config=None):
-    config = config or data["config"]
-    if config["mode"] != "full" or not config["export_submission"]:
-        raise RuntimeError("Smoke cannot create a competition submission.")
-    zip_path = Path(config["run_dir"]) / "submission.zip"
-    if zip_path.exists():
-        raise FileExistsError(zip_path)
-    directory = Path(config["run_dir"]) / "submission_files"
-    checked = export_split(data, frame, directory, split="test")
-    if sum(item["records"] for item in checked) != EXPECTED_TEST_RECORDS:
-        raise RuntimeError("Submission record count does not match the pinned release.")
-    if sum(item["aspects"] for item in checked) != EXPECTED_TEST_ASPECTS:
-        raise RuntimeError("Submission aspect count does not match the pinned release.")
-    return write_submission_zip(directory, checked, zip_path)
+def validate_archive(path, bundles):
+    expected = [f'subtask_1/pred_{name}.jsonl' for name in DATASET_ORDER]
+    totals = {'files': 0, 'records': 0, 'aspects': 0}
+    with zipfile.ZipFile(path) as archive:
+        if archive.namelist() != expected or archive.testzip() is not None:
+            raise RuntimeError('Invalid ZIP filenames, ordering, duplicates or CRC.')
+        for name, entry in zip(DATASET_ORDER, expected):
+            records = [json.loads(line) for line in archive.read(entry).decode('utf-8').splitlines() if line.strip()]
+            source = bundles[name]['records']
+            if [r.get('ID') for r in records] != [r['sample_id'] for r in source]:
+                raise RuntimeError(f'Archive ID order/coverage mismatch for {name}.')
+            for pred, gold_identity in zip(records, source):
+                if set(pred) != {'ID', 'Aspect_VA'} or [a.get('Aspect') for a in pred['Aspect_VA']] != gold_identity['aspects']:
+                    raise RuntimeError('Archive schema or original-aspect coverage mismatch.')
+                for aspect in pred['Aspect_VA']:
+                    if set(aspect) != {'Aspect', 'VA'} or not re.fullmatch(r'[1-9]\.[0-9]{2}#[1-9]\.[0-9]{2}', aspect['VA']):
+                        raise RuntimeError('Invalid archive annotation schema or rounding.')
+                    if not all(1 <= v <= 9 for v in parse_va(aspect['VA'], name)):
+                        raise RuntimeError('Archive prediction outside allowed range.')
+                    totals['aspects'] += 1
+            totals['files'] += 1
+            totals['records'] += len(records)
+    return totals
+
+
+def write_zip(directory, bundles, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix('.tmp')
+    with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in DATASET_ORDER:
+            file = f'pred_{name}.jsonl'
+            archive.write(Path(directory) / file, f'subtask_1/{file}')
+    validate_archive(temporary, bundles)
+    temporary.replace(path)
+    return path
+
+
+def make_submission(data, predictions, row_keys, directory, neural_summary, real_model):
+    if data['config']['mode'] != 'full':
+        raise RuntimeError('Smoke cannot emit a competition submission.')
+    if not real_model or not neural_summary['stage_b']['encoder_changed']:
+        raise RuntimeError('Submission requires verified real mmBERT-base Stage B training.')
+    rows = data['rows']['test']
+    if row_keys != [r['row_key'] for r in rows] or any(r['valence'] is not None or r['arousal'] is not None for r in rows):
+        raise RuntimeError('Full untouched test coverage and no test gold are required.')
+    directory = Path(directory)
+    bundles, _ = export_predictions(rows, predictions, row_keys, directory / 'files')
+    path = write_zip(directory / 'files', bundles, directory.with_suffix('.zip'))
+    actual = validate_archive(path, bundles)
+    expected_records = sum(len(b['records']) for b in data['bundles']['test'].values())
+    if actual['records'] != expected_records or actual['aspects'] != len(rows):
+        raise RuntimeError('Archive does not cover the official test split.')
+    return path

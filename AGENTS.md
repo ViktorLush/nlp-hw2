@@ -1,11 +1,7 @@
-# Experiments in this directory
+# Final DimASR MMoE-RC
 
-This is the DimASR mmBERT research code. The entry point is `notebooks/03_mmbert_experiments.ipynb`. Implementation lives in `src/`. `configs/default.yaml` is the only configuration.
+`CODEX_FINAL_MMOE_RC_PROMPT.md` in the parent directory was the reconstruction specification. The sole active notebook is `notebooks/final_solution.ipynb`; implementation lives in `src/`, configuration in `configs/final.yaml`.
 
-Do not modify the official DimABSA2026 checkout. Locally it is the sibling directory `../DimABSA2026`, pinned at `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`.
+Do not modify the official sibling `../DimABSA2026`, pinned at `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`. Test VA must never be parsed into modeling objects or used for selection. Keep the three internal train partitions and both seeds disjoint as specified. No ensemble or frozen-small runtime paths.
 
-Do not start a `full` training run unless the user asks for it. `synthetic` and the unit tests are the checks that can run locally. Do not invent development or test scores.
-
-Test gold is never stored, never used as a feature, and never used to choose a model. A corrector trained on frozen-small residuals is not applied to mmBERT-base. `synthetic` and `smoke` must not write `submission.zip`.
-
-New work goes through `src/`. The notebook only calls those functions.
+Do not start full training unless explicitly requested. Smoke uses real mmBERT-base on small subsets and must not emit competition archives. Test doubles live only under `tests/`. Keep the notebook modular. Old research evidence lives in Git commit `8048d7c` and the documented pre-reconstruction archive; existing ignored runs are unrelated and must not be reused.

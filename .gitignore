@@ -2,8 +2,6 @@
 __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
-.mplconfig/
 runs/
-dim_asr_work/
 *.pyc
 .DS_Store

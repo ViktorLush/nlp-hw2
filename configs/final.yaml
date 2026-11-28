@@ -1,0 +1,46 @@
+mode: smoke
+device: auto
+precision: fp32  # CUDA may explicitly use fp16; MPS/CPU use fp32
+offline: false
+paths:
+  official_repo: ../DimABSA2026
+  work_root: runs/final
+model:
+  name: jhu-clsp/mmBERT-base
+  revision: c5955035435e2bf121cde7f3c8863ef52ff35d82
+  hidden_size: 768
+  max_length: 192
+  attention: sdpa
+  gradient_checkpointing: true
+partition:
+  seed: 2026
+  fractions: [0.80, 0.05, 0.15]
+training:
+  seeds: [42, 123]
+  alpha: 0.5
+  weight_decay: 0.01
+  logsigma_lr: 0.001
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  micro_batch: 4
+  eval_batch: 8
+  refinement: true
+  stages:
+    A: {epochs: 2, patience: null, encoder_lr: 0, head_lr: 0.0003, effective_batch: 32}
+    B: {epochs: 10, patience: 3, encoder_lr: 0.00002, head_lr: 0.0001, effective_batch: 32}
+    C: {epochs: 15, patience: 4, encoder_lr: 0, head_lr: 0.0003, effective_batch: 128}
+correction:
+  enabled: true
+  folds: 5
+  pca_components: 32
+  iterations: 500
+  depth: 4
+  learning_rate: 0.03
+  l2_leaf_reg: 10
+  early_stopping_rounds: 50
+  thread_count: 4
+  eta_grid: [0, 0.25, 0.5, 0.75, 1]
+smoke:
+  records_per_dataset: {neural_train: 2, neural_valid: 2, calibration: 6, dev: 2, test: 1}
+  correction_iterations: 5
+  correction_folds: 2

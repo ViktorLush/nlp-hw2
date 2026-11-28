@@ -1,64 +1,43 @@
-import os
-import subprocess
-import sys
+import json
+from pathlib import Path
+import nbformat
+import numpy as np
+import pytest
 
-from src.cross_validation import run_grouped_oof
-from src.data import prepare_data
-from src.encoder import extract_features
-from src.ensemble import average_predictions
-from src.correction import run_correction
-from src.evaluation import evaluate_models
-from src.submission import make_submission
-from src.training import finetune_base, run_consistency, run_head_benchmark
-from src.utils import PROJECT_ROOT, load_config, zip_analysis
-from src.visualization import plot_head_comparison, plot_history
+from conftest import FixtureEncoder,FixtureTokenizer
+from src.model import MMoERC
+from src.pipeline import prepare_run,train_and_calibrate,evaluate_and_select,export_test
+from src.utils import PROJECT_ROOT,run_identity
 
 
-def test_imports_do_not_create_a_run(tmp_path):
-    env = os.environ.copy()
-    env["DIMASR_WORK_ROOT"] = str(tmp_path)
-    env["PYTHONPATH"] = str(PROJECT_ROOT)
-    env["MPLBACKEND"] = "Agg"
-    code = (
-        "import src.data, src.encoder, src.heads, src.losses, src.training, "
-        "src.evaluation, src.cross_validation, src.ensemble, src.correction, "
-        "src.visualization, src.submission, src.utils"
-    )
-    subprocess.check_call([sys.executable, "-c", code], cwd=PROJECT_ROOT, env=env)
-    assert list(tmp_path.iterdir()) == []
+def test_module_pipeline_two_seeds_and_inference_resume(config,tmp_path,monkeypatch):
+    def initialize(_config):
+        return FixtureTokenizer(),MMoERC(FixtureEncoder(),2),{'real_mmbert':False,'revision':'test-fixture'}
+    monkeypatch.setattr('src.pipeline.initialize_model',initialize)
+    data=prepare_run(config,tmp_path/'run')
+    results=train_and_calibrate(data)
+    selection=evaluate_and_select(data,results)
+    manifest=export_test(data,selection)
+    assert {r['seed'] for r in results}=={42,123}
+    assert manifest['final_zip'] is None and not list(data['run_dir'].rglob('*.zip'))
+    again=train_and_calibrate(data,action='inference')
+    for before,after in zip(results,again):
+        np.testing.assert_array_equal(before['raw'],after['raw'])
+        np.testing.assert_array_equal(before['corrected'],after['corrected'])
+    changed={**config,'model':{**config['model'],'max_length':128}}
+    with pytest.raises(RuntimeError,match='identity changed'):
+        prepare_run(changed,tmp_path/'run')
 
 
-def test_synthetic_run_all(tmp_path):
-    config = load_config(mode="synthetic", work_root=tmp_path)
-    data = prepare_data(config)
-    assert data["alignment"]["verified_for_consistency"]
-    assert data["triplets"]
-    assert all(row["valence"] is None for row in data["rows"]["test"])
-    features = extract_features(data)
-    assert features["features"]["train"].shape[0] == len(data["active_rows"]["train"])
-    assert features["encoder_dim"] == 32
-    results = run_head_benchmark(features, data["config"])
-    assert list(results["comparison"]["head"]) == ["H1", "H2", "H3", "H4", "H5"]
-    evaluate_models(results, data)
-    plot_head_comparison(results)
-    plot_history(results["history"], data["run_dir"])
-    consistency = run_consistency(features, results, data["config"])
-    assert set(consistency["lambda"]) == {0.0, 0.1}
-    oof = run_grouped_oof(features, results, data["config"])
-    assert oof["row_key"].nunique() == len(data["active_rows"]["train"])
-    ensemble = average_predictions(oof, data["config"])
-    assert ensemble["head"].eq("ensemble").all()
-    correction = run_correction(oof, data["config"], results["dev_predictions"], features)
-    assert not correction["dev"].empty
-    assert not correction["dev"]["fit_on_dev"].any()
-    base = finetune_base(data, data["config"], heads=("H1",))
-    assert not bool(base["summary"]["real_mmbert_loaded"].iloc[0])
-    assert bool(base["summary"]["encoder_changed_during_joint"].iloc[0])
-    try:
-        make_submission(results["dev_predictions"], data, data["config"])
-    except RuntimeError as exc:
-        assert "Smoke" in str(exc)
-    else:
-        raise AssertionError("Synthetic mode created a competition submission.")
-    archive = zip_analysis(data["run_dir"])
-    assert archive.is_file() and archive.stat().st_size > 0
+def test_notebook_single_entry_and_no_embedded_implementation():
+    paths=list((PROJECT_ROOT/'notebooks').glob('*.ipynb'))
+    assert [p.name for p in paths]==['final_solution.ipynb']
+    notebook=nbformat.read(paths[0],as_version=4)
+    nbformat.validate(notebook)
+    source='\n'.join(c.source for c in notebook.cells if c.cell_type=='code')
+    assert 'MODE = os.getenv("DIMASR_MODE", "smoke")' in source
+    assert all(name in source for name in ['prepare_run','sanity_check','train_and_calibrate','evaluate_and_select','export_test'])
+    assert not any(line.startswith(('class ','def ')) for line in source.splitlines())
+    for c in notebook.cells:
+        if c.cell_type=='code':
+            compile(c.source,str(paths[0]),'exec')

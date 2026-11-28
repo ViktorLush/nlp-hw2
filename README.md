@@ -1,118 +1,102 @@
-# DimASR mmBERT experiments
+# DimASR MMoE-RC
 
-Regression-head experiments for SemEval-2026 Task 3, Subtask 1. One frozen mmBERT encoder, five heads, one trainer, then cross-lingual consistency, grouped out-of-fold predictions, residual correction and an optional mmBERT-base fine-tune.
+The single notebook [notebooks/final_solution.ipynb](notebooks/final_solution.ipynb) runs the complete selected system: fully fine-tuned `jhu-clsp/mmBERT-base`, the H5 Multi-gate Mixture of Experts head, Global LogSigma, and optional CatBoost residual correction. It predicts aspect-conditioned Valence/Arousal in [1,9] for SemEval-2026 DimABSA Track A Subtask 1. There is no ensemble or historical checkpoint dependency.
 
-The official `DimABSA2026` checkout is not part of this project and is not modified. Locally it sits next to this directory at `../DimABSA2026`, pinned to commit `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`. Set `DIMASR_DATA_ROOT` if the checkout is somewhere else. If neither is present, a full or smoke run clones that commit.
+The encoder is pinned to `c5955035435e2bf121cde7f3c8863ef52ff35d82`. The immutable sibling `../DimABSA2026` is pinned to `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`; the loader checks all thirty data files and the evaluator hash. An absent checkout is fetched automatically. Set `DIMASR_DATA_ROOT` to an **official repository checkout** at that commit. The tokenizer/model download is automatic when absent; `offline: true` requires an existing Hugging Face snapshot.
 
-`synthetic` is the default. It runs the whole pipeline on a tiny stand-in encoder and does not produce a DimASR score. `smoke` is a small slice of the real corpus. `full` is the real training run.
-
-## Setup
+Use Python 3.14 with the exact versions in `requirements.txt`, verified in the existing macOS arm64 environment. A fresh dependency installation and other Python/OS combinations have not been tested.
 
 ```bash
-python -m venv .venv
+cd dimasr-mmbert
+python3.14 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m pip check
+python -m ipykernel install --user --name dimasr-mmoe --display-name 'DimASR MMoE-RC'
 ```
 
-The code was checked with torch 2.15 and transformers 5.24. A CPU environment is enough for `synthetic` and for the unit tests. `full` uses CUDA when it is present, and Apple MPS otherwise. The frozen encoder and the heads run in FP32 on MPS. The CUDA FP16 scaler is used only for base fine-tuning on NVIDIA GPUs.
+Open the notebook in Jupyter or VS Code, select that kernel, and run all cells. It finds the project root from either the project, its parent, or `notebooks/`. The source package is required alongside the notebook; a notebook with missing modules is not self-contained. The optional dependency-installation cell can install the same requirements in a fresh notebook kernel.
+
+Smoke is the default. It loads **real mmBERT-base** on small real-data subsets, runs A/B/C for one epoch each for both seeds, calibrates, checks official scoring, and saves test subset predictions. It cannot generate a competition archive. It is still the full-size base model; allow several GB of RAM and roughly 30 GB of free disk for two-seed resumable checkpoints, plus the pretrained download cache (the retained verification smoke artifacts occupy about 21 GB). Unit tests use small stand-ins only under `tests/`.
 
 ```bash
+# Same module path as the notebook, convenient for a terminal smoke run:
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 python -m src.pipeline --mode smoke --device cpu
+# Meaningful contract, training, correction and export tests:
 python -m pytest tests -q
+# Include the optional cached real base forward/backward test:
+HF_HUB_OFFLINE=1 DIMASR_TEST_REAL_MODEL=1 python -m pytest tests -q
 ```
 
-## Train the frozen encoder on a Mac
-
-This is the mmBERT-small benchmark: one frozen encoder, then the five regression heads. It does not include mmBERT-base fine-tuning. The machine needs Apple Metal. This repository was prepared next to the pinned data checkout.
-
-1. Open a terminal in `dimasr-mmbert`.
-2. Create the environment and install the dependencies:
+For full training, set `MODE="full"`, `ACTION="train"` in the notebook and choose `DEVICE="auto"`, `"mps"`, `"cuda"` or `"cpu"`. Alternatively:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+python -m src.pipeline --mode full --device mps
 ```
 
-3. Check that PyTorch sees the GPU:
+This deliberately starts the expensive full run. It was **not** launched during reconstruction. CPU full mode is supported but slow. MPS and CPU use FP32; CUDA FP16 is an explicit configuration option, with FP32 available as fallback. SDPA and activation checkpointing avoid a FlashAttention dependency. MPS/CUDA training has not been validated here.
+
+`configs/final.yaml` centralizes the schedule, microbatch, device, precision and correction settings. Default effective batches are 32/32/128, with microbatch 4. The sampler uses actual neural-training frequencies, alpha 0.5. AdamW excludes biases, norms and LogSigma from decay. The scheduler advances only after successful updates; final partial accumulation windows use their actual example count.
+
+Official preprocessing yields 36,432 train, 3,267 dev and 16,186 test aspects. Counts are diagnostics, not forced row filters. We skip 2,634 training NULL aspects and quarantine three invalid training VA annotations. We exclude 40 training rows in 26 connected components overlapping official evaluation text, leaving the common manifest:
+
+| Partition | Aspects | Use |
+|---|---:|---|
+| Neural training | 29,112 | A/B/C fitting |
+| Neural validation | 1,820 | Checkpoint selection, early stopping |
+| Calibration | 5,460 | Residual correction fitting and selection |
+
+Connected groups join sentence aspects, normalized text duplicates across datasets, and structurally verified RU/UK/TT translations. Official dev/test remain intact. Both independent seeds (42,123) share this manifest. Data auditing records all overlap exclusions and per-dataset counts.
+
+Aspect-first pairs preserve the complete aspect under truncation (maximum 192). The contextual CLS and aspect-sequence mean each have width 768; the 32-dimensional trainable dataset embedding makes the head input 1,568. H5 projects to 256, uses eight residual experts of width 128, and combines all experts through independent V/A gates. The original +0.5 own-language logit prior and zero-initialized gate projections are preserved. Outputs use `1+8*sigmoid`. LogSigma learns two global task weights, not per-example uncertainty.
+
+A freezes the encoder; B trains every encoder parameter and restores its best internal-validation checkpoint; optional C continues the same trained head with a frozen encoder. C is retained only when it beats B. B is never replaced by frozen warmup; a worse-than-A result is explicitly reported. The selected neural model freezes permanently before calibration. No frozen feature caches are used, avoiding stale representations across stages.
+
+Calibration compares raw, dataset bias, and F1/F2/F3 CatBoost with natural/balanced weighting on common grouped outer folds. Inner groups choose tree counts; PCA is fitted only to the fitting rows at each level. Small smoke folds disclose a fixed-schedule fallback; full mode requires five outer folds with dataset coverage and valid inner groups. The fixed refit tree counts are the medians of inner-selected counts. Independent V/A eta values are selected jointly using official combined Macro RMSE; zero preserves raw predictions. Saved correctors bind to the exact neural checkpoint and include feature/preprocessing schemas and artifact hashes.
+
+Each seed's single calibration-selected candidate is checked once against its raw official dev output. Correction survives only when it improves that same-seed dev Macro RMSE. The seed with the best retained dev metric wins (ties:42). Dev is model-selection data, not an independent quality estimate. Lowercased duplicate aspects use the last exported prediction, with original identities retained and two-decimal predictions scored. Macro RMSE is the mean of ten per-dataset two-dimensional VA RMSEs; it is not pooled coordinate RMSE.
+
+Runs use deterministic paths `runs/final/<mode>_<identity>/`. Rerunning with identical code/config/data/environment resumes compatible stages. Every epoch boundary saves model, optimizer, scheduler, scaler and RNG. An interrupted partial epoch restarts from its preceding boundary. Changes to source code, dependencies, device, tokenizer/model revisions, seed or partitions reject stale reuse. Moving to a different environment requires deliberate revalidation and may require a new run.
 
 ```bash
-python -c "import torch; print('mps', torch.backends.mps.is_available())"
+# Resume: use identical config/mode/device and the printed run directory.
+python -m src.pipeline --mode full --device mps --run-dir runs/final/full_<identity>
+# Completed checkpoints + correctors: evaluate and export without training/refitting.
+python -m src.pipeline --mode full --device mps --action inference --run-dir runs/final/full_<identity>
 ```
 
-The line must print `mps True`.
+Equivalent notebook settings are `RUN_DIR="..."` and `ACTION="train"` or `"inference"`. Environment overrides: `DIMASR_MODE`, `DIMASR_ACTION` (notebook), `DIMASR_DEVICE`, `DIMASR_RUN_DIR` (notebook), `DIMASR_DATA_ROOT`, `DIMASR_WORK_ROOT`.
 
-4. Confirm the data checkout is the sibling directory `../DimABSA2026` and that `git -C ../DimABSA2026 rev-parse HEAD` prints `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`.
-5. Run the offline wiring check first:
+Expected full-run outputs (not generated by smoke):
 
-```bash
-python -m pytest tests -q
+```text
+runs/final/full_<identity>/
+  partition_manifest.csv, data_audit.json, run.json, selection.json
+  seed42/                         # also seed123/
+    A/, B/, C/                    # best.pt, latest.pt, history.json
+    selected.pt, training_summary.json, model_provenance.json
+    correction/                   # folds, held-out residuals, selection, saved corrector
+    dev_predictions.csv, test_predictions.csv, dev_decision.json
+    official_dev_raw/, official_dev_candidate/
+  submissions/seed42_raw.zip       # also seed123_raw.zip
+  submissions/seed42_corrected.zip # only if selected on calibration; same for seed123
+  final_submission.zip
+  submission_manifest.json
 ```
 
-6. Open `notebooks/03_mmbert_experiments.ipynb` with the working directory set to `dimasr-mmbert`. In the first cell set `MODE = "smoke"` and run all cells. The log must contain `Feature device: mps` and `Head training device: mps`. Smoke uses a few records from each dataset. Its errors are not a DimASR score.
-7. For the real frozen-encoder training, set `MODE = "full"` and run the cells through residual correction. Stop before the cell **mmBERT-base fine-tuning**. That later cell loads a second, larger encoder. `full` downloads `jhu-clsp/mmBERT-small` at revision `cb354c22829c363bc11a8fbd6dca095259b87b31` on the first feature extraction, then trains H1–H5 for 30 epochs on three seeds.
-8. If extraction runs out of memory, set `eval_batch` in `configs/default.yaml` from 32 to 8 and start a new run. Cached features from another batch size must not be reused; a new run directory is created automatically.
+All archives contain exactly `subtask_1/pred_<dataset>.jsonl` for the ten datasets. The code validates every ZIP entry after reopening it, including IDs, original aspect order/duplicates, schema, finite [1,9] values, rounding and full coverage. The final manifest records data/partition/model identities, seed, correction, selected dev metric and ZIP hash. Full test output contains no labels. No archive is uploaded automatically. The course competition webpage could not be retrieved in this environment, so any additional course-specific packaging rule still needs checking before upload.
 
-Artifacts are written under `runs/`. The notebook prints that path after data preparation.
+The active source tree is:
 
-## Run the experiment
-
-Open `notebooks/03_mmbert_experiments.ipynb` and run all cells. The first cell sets the mode:
-
-```python
-MODE = "synthetic"  # synthetic | smoke | full
+```text
+configs/final.yaml
+src/{data,encoder,heads,model,losses,training,correction,evaluation,submission,pipeline,utils}.py
+notebooks/final_solution.ipynb
+tests/{conftest,test_data,test_model,test_training,test_correction,test_export,test_pipeline}.py
+scripts/package_solution.py
+README.md, AUDIT.md, AGENTS.md, requirements.txt, pytest.ini, .gitignore
 ```
 
-`DIMASR_MODE` overrides that value when the notebook does not pass `mode=` itself. `DIMASR_DATA_ROOT` points at a Subtask 1 directory when the pinned checkout is not at the default path. `DIMASR_WORK_ROOT` chooses where artifacts are written. On Kaggle the default is `/kaggle/working/dimasr_runs`. Otherwise artifacts go to `runs/`, which is gitignored.
+`python scripts/package_solution.py` creates `runs/solution_source.zip` with notebook, modules, config, tests and instructions. The official data is fetched by pinned commit and pretrained weights by pinned revision; neither is bundled. Existing ignored historical `runs/mmbert_*` are preserved but never searched or loaded. Historical source/notebooks are recoverable from Git commit `8048d7c` and the pre-reconstruction archive documented in [AUDIT.md](AUDIT.md).
 
-No intermediate files have to be copied between stages. Each stage reads the previous return value, and everything is also written under the same run directory.
-
-## Kaggle
-
-1. Add this repository and the pinned DimABSA Subtask 1 files. The first data call uses `DIMASR_DATA_ROOT` or `/kaggle/input` when either is present, and otherwise clones commit `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`.
-2. Install `requirements.txt` if the kernel does not already have the packages. CatBoost is used for residual correction.
-3. Set `MODE = "smoke"` for a short real-data pass, or `MODE = "full"` for the training run. `full` needs a GPU. Smoke numbers are not comparable to a full run.
-4. Run all cells. `smoke` does not download mmBERT-base: the base stage uses a tiny stand-in. `full` loads `jhu-clsp/mmBERT-base` at `c5955035435e2bf121cde7f3c8863ef52ff35d82`.
-5. The competition ZIP is written only in `full` mode, from the fine-tuned base model, after the dev comparison. It is not written from the frozen-small benchmark and it is not written in `synthetic` or `smoke`.
-
-## Modules
-
-| Module | Responsibility |
-|---|---|
-| `src/data.py` | Load and validate the ten datasets, drop train NULL and out-of-range VA, ignore test gold, align RU/UK/TT, build grouped folds |
-| `src/encoder.py` | Pinned mmBERT loading, pair masks, CLS plus aspect-mean pooling, feature cache |
-| `src/heads.py` | H1–H5 |
-| `src/losses.py` | Global LogSigma and the cross-lingual consistency penalty |
-| `src/training.py` | The shared head trainer and mmBERT-base fine-tuning |
-| `src/evaluation.py` | Official-contract macro VA RMSE and the prediction table |
-| `src/cross_validation.py` | Grouped out-of-fold predictions with a fixed epoch budget |
-| `src/ensemble.py` | Equal-weight average of aligned predictions |
-| `src/correction.py` | Bias shrinkage, Ridge, random forest and CatBoost |
-| `src/visualization.py` | Comparison and history plots |
-| `src/submission.py` | The ten-file `subtask_1/pred_*.jsonl` ZIP |
-| `src/utils.py` | Configuration, seeds, run directories |
-
-`configs/default.yaml` is the only experiment configuration. A mode overlay changes the budget. It does not change the head definitions or the full-run hyperparameters.
-
-## H5 ablations
-
-Five independent experiments use the frozen mmBERT-small cache and the H5 head. They do not combine CCC, consistency, translation and a modified LogSigma, and they do not fine-tune the encoder. Notebooks:
-
-- `notebooks/04_loss_ablation.ipynb`
-- `notebooks/05_catboost_correction.ipynb`
-- `notebooks/06_logsigma_ablation.ipynb`
-- `notebooks/07_consistency.ipynb`
-- `notebooks/08_frozen_translation.ipynb`
-
-The methodology is in `DIMASR_RESEARCH_LOG.md`. The notebooks cache train, development and test features before the encoder is released. The default mode is `synthetic`. `full` uses seeds 42 and 123 and is the only mode that writes a submission ZIP. Test labels are never read.
-
-## Heads and schedule
-
-All five heads read the same cached `[N, 2D]` features and a learned dataset embedding. H1 is the v2 dual residual head. H2 routes each example to one language branch. H3 adds a zero-initialized language residual in logit space. H4 mixes six projected streams with a row-stochastic matrix. H5 is a dense two-gate mixture of two shared experts and six language experts.
-
-The frozen-small benchmark uses seeds 42, 123 and 2026, batch 128, 30 epochs, patience 5, head learning rate `3e-4`, LogSigma learning rate `1e-3`, and the square-root dataset sampler. Selection uses the macro of per-dataset VA RMSE. H1 is always kept. A mean gap below `0.005` prefers the smaller head.
-
-Base fine-tuning starts from fresh head weights. The head warms up for 2 epochs at `1e-4` while the encoder is frozen, then joint training uses encoder `2e-5`, head `1e-4` and LogSigma `1e-3`. A later stage replaces the previous one only when its live development score is strictly better.
-
-## What a synthetic run is
-
-`synthetic` builds ten tiny datasets, runs every stage, and checks that a submission ZIP is refused. Printed RMSE values from that run are wiring checks. They are not development or test scores.
+The assignment separately requires the course-template report, a comparable baseline result, experiment/error discussion, and a successful CodaBench submission identifier/score. This focused reconstruction does not satisfy those reporting/upload obligations. See the two assignment PDFs in `../info/`; package the modular notebook rather than submitting it without its imports.
