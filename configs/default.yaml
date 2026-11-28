@@ -1,0 +1,147 @@
+# One configuration for the mmBERT DimASR experiments.
+# Change `mode` (or set DIMASR_MODE) and run the notebook from the top.
+# synthetic: offline stand-in, not a DimASR score.
+# smoke: small slice, real data, real mmBERT-small if the snapshot is present.
+# full: the complete training run. It expects a GPU and is not started by the tests.
+
+mode: synthetic
+
+paths:
+  official_repo: ../DimABSA2026
+  work_root: runs
+
+pins:
+  data_commit: bdc93be1224106ae7d3eb95739c02a76ed4ae8a1
+  data_fingerprint: 5ebdb948f75e833935618617819342c2e85e78e95f8e2b398b92c87e269ed66c
+  data_repo_url: https://github.com/DimABSA/DimABSA2026.git
+  evaluator_sha256: 75eee32e50c5ebbd0000ed810b818954abedb9899f56987227c813667e3f9dbe
+  small_model: jhu-clsp/mmBERT-small
+  small_revision: cb354c22829c363bc11a8fbd6dca095259b87b31
+  small_hidden: 384
+  base_model: jhu-clsp/mmBERT-base
+  base_revision: c5955035435e2bf121cde7f3c8863ef52ff35d82
+  base_hidden: 768
+  rope_theta: 160000
+  nllb_model: facebook/nllb-200-distilled-600M
+  nllb_revision: f8d333a098d19b4fd9a8b18f94170487ad3f821d
+
+data_contract:
+  reference_counts: {train: 36432, dev: 3267, test: 16186}
+  null_skipped: 2634
+  quarantine: 3
+  dev_repeated_aspect_records: 114
+  test_casefold_records: 6
+  text_duplicate_rows: 33
+  test_records: 9658
+  test_aspects: 16186
+
+features:
+  max_length: 192
+  compare_length: 128
+  eval_batch: 32
+  pooling: cls+aspect_mean
+  precision: fp32
+  dataset_dim: 32
+
+training:
+  alpha: 0.5
+  batch_size: 128
+  epochs: 30
+  patience: 5
+  min_delta: 0.0
+  head_lr: 0.0003
+  logsigma_lr: 0.001
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  seeds: [42, 123, 2026]
+  tie_delta: 0.005
+  heads: [H1, H2, H3, H4, H5]
+
+consistency:
+  lambda: 0.1
+  triplets_per_step: 8
+
+oof:
+  folds: 5
+  epochs: 8
+  seed: 42
+
+correction:
+  eta: [0.0, 0.25, 0.5, 0.75, 1.0]
+  shrink: 30
+  ridge_alpha: 1.0
+  forest_trees: 200
+  forest_depth: 6
+  forest_min_leaf: 10
+  catboost_iterations: 500
+  catboost_depth: 4
+  catboost_lr: 0.03
+  catboost_l2: 10.0
+  early_stopping_rounds: 50
+  thread_count: 4
+  seed: 42
+
+finetune:
+  warmup_epochs: 2
+  warmup_patience: 2
+  warmup_head_lr: 0.0001
+  joint_epochs: 10
+  joint_patience: 3
+  encoder_lr: 0.00002
+  head_lr: 0.0001
+  logsigma_lr: 0.001
+  micro_batch: 16
+  grad_accum: 2
+  eval_batch: 32
+  refinement: false
+  refinement_epochs: 15
+  refinement_patience: 4
+  refinement_head_lr: 0.0003
+  holdout_fold: null
+
+# Mode overlays replace the matching keys above. Full keeps the training block.
+modes:
+  synthetic:
+    epochs: 1
+    seeds: [42]
+    batch_size: 16
+    patience: 5
+    oof_epochs: 1
+    oof_folds: 2
+    encoder_kind: tiny
+    finetune_encoder: tiny
+    benchmark_hidden: 32
+    finetune_hidden: 32
+    max_length: 32
+    eval_batch: 8
+    finetune_warmup_epochs: 1
+    finetune_joint_epochs: 1
+    finetune_micro_batch: 8
+    catboost_iterations: 30
+    export_submission: false
+    require_gpu: false
+  smoke:
+    epochs: 1
+    seeds: [42]
+    batch_size: 32
+    patience: 2
+    records_per_dataset: {train: 8, dev: 4, test: 2}
+    oof_epochs: 1
+    oof_folds: 2
+    encoder_kind: mmbert-small
+    finetune_encoder: tiny
+    benchmark_hidden: 384
+    finetune_hidden: 768
+    finetune_warmup_epochs: 1
+    finetune_joint_epochs: 1
+    catboost_iterations: 30
+    export_submission: false
+    require_gpu: false
+  full:
+    encoder_kind: mmbert-small
+    finetune_encoder: mmbert-base
+    benchmark_hidden: 384
+    finetune_hidden: 768
+    export_submission: true
+    require_gpu: true
