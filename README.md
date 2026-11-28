@@ -1,6 +1,6 @@
 # DimASR MMoE-RC
 
-The single notebook [notebooks/final_solution.ipynb](notebooks/final_solution.ipynb) runs the complete selected system: fully fine-tuned `jhu-clsp/mmBERT-base`, the H5 Multi-gate Mixture of Experts head, Global LogSigma, and optional CatBoost residual correction. It predicts aspect-conditioned Valence/Arousal in [1,9] for SemEval-2026 DimABSA Track A Subtask 1. There is no ensemble or historical checkpoint dependency.
+The canonical local notebook [notebooks/final_solution.ipynb](notebooks/final_solution.ipynb) runs the complete selected system: fully fine-tuned `jhu-clsp/mmBERT-base`, the H5 Multi-gate Mixture of Experts head, Global LogSigma, and optional CatBoost residual correction. It predicts aspect-conditioned Valence/Arousal in [1,9] for SemEval-2026 DimABSA Track A Subtask 1. There is no ensemble or historical checkpoint dependency.
 
 The encoder is pinned to `c5955035435e2bf121cde7f3c8863ef52ff35d82`. The immutable sibling `../DimABSA2026` is pinned to `bdc93be1224106ae7d3eb95739c02a76ed4ae8a1`; the loader checks all thirty data files and the evaluator hash. An absent checkout is fetched automatically. Set `DIMASR_DATA_ROOT` to an **official repository checkout** at that commit. The tokenizer/model download is automatic when absent; `offline: true` requires an existing Hugging Face snapshot.
 
@@ -17,7 +17,13 @@ python -m ipykernel install --user --name dimasr-mmoe --display-name 'DimASR MMo
 
 Open the notebook in Jupyter or VS Code, select that kernel, and run all cells. It finds the project root from either the project, its parent, or `notebooks/`. The source package is required alongside the notebook; a notebook with missing modules is not self-contained. The optional dependency-installation cell can install the same requirements in a fresh notebook kernel.
 
-Smoke is the default. It loads **real mmBERT-base** on small real-data subsets, runs A/B/C for one epoch each for both seeds, calibrates, checks official scoring, and saves test subset predictions. It cannot generate a competition archive. It is still the full-size base model; allow several GB of RAM and roughly 30 GB of free disk for two-seed resumable checkpoints, plus the pretrained download cache (the retained verification smoke artifacts occupy about 21 GB). Unit tests use small stand-ins only under `tests/`.
+For Kaggle, upload [notebooks/kaggle_training.ipynb](notebooks/kaggle_training.ipynb), enable Internet and a GPU, then Run All. It clones `https://github.com/ViktorLush/nlp-hw2.git` at the verified final-pipeline commit `a117e40957001e798bd68a77b3cc22ac3182ae19`, installs its Kaggle dependency profile while retaining the preinstalled CUDA PyTorch, and calls the same pipeline functions. The additional notebook was explicitly requested after the original single-notebook reconstruction.
+
+The Kaggle notebook defaults to `MODE="full"`, `ACTION="train"`, CUDA and the same FP32/configured schedule. Set `MODE="smoke"` for a wiring check. The pinned repository already contains all required pipeline modules; uploading this standalone bootstrap notebook does not require pushing it to GitHub first. Setup can request a kernel restart if it replaces an already imported package. Kaggle execution/CUDA compatibility has not been tested locally.
+
+Kaggle documents a [20 GB saved-output limit](https://www.kaggle.com/docs/notebooks). Training checkpoints, clone, data and downloads therefore use `/kaggle/tmp/dimasr`; compact output is copied to `/kaggle/working/dimasr_outputs/<run>/`. Completed snapshots retain selected models, correctors, diagnostics, predictions and the final ZIP, while omitting duplicate stage weights. On ordinary training errors/manual interruption, a snapshot also retains stage checkpoints for the unfinished seed. Hard session termination cannot run that snapshot handler. Save/download the outputs before ending the session; full training may exceed a session's runtime quota. To continue, attach a saved run as Kaggle input, set `RESUME_FROM` to its run folder, and choose `ACTION="train"` or `"inference"` with the same environment/configuration.
+
+The local notebook defaults to smoke. It loads **real mmBERT-base** on small real-data subsets, runs A/B/C for one epoch each for both seeds, calibrates, checks official scoring, and saves test subset predictions. It cannot generate a competition archive. It is still the full-size base model; allow several GB of RAM and roughly 30 GB of free disk for two-seed resumable checkpoints, plus the pretrained download cache (the retained verification smoke artifacts occupy about 21 GB). Unit tests use small stand-ins only under `tests/`.
 
 ```bash
 # Same module path as the notebook, convenient for a terminal smoke run:
@@ -91,8 +97,8 @@ The active source tree is:
 ```text
 configs/final.yaml
 src/{data,encoder,heads,model,losses,training,correction,evaluation,submission,pipeline,utils}.py
-notebooks/final_solution.ipynb
-tests/{conftest,test_data,test_model,test_training,test_correction,test_export,test_pipeline}.py
+notebooks/{final_solution,kaggle_training}.ipynb
+tests/{conftest,test_data,test_model,test_training,test_correction,test_export,test_pipeline,test_kaggle_notebook}.py
 scripts/package_solution.py
 README.md, AUDIT.md, AGENTS.md, requirements.txt, pytest.ini, .gitignore
 ```

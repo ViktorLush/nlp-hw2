@@ -29,15 +29,18 @@ def test_module_pipeline_two_seeds_and_inference_resume(config,tmp_path,monkeypa
         prepare_run(changed,tmp_path/'run')
 
 
-def test_notebook_single_entry_and_no_embedded_implementation():
+def test_notebook_entrypoints_and_no_embedded_implementation():
     paths=list((PROJECT_ROOT/'notebooks').glob('*.ipynb'))
-    assert [p.name for p in paths]==['final_solution.ipynb']
-    notebook=nbformat.read(paths[0],as_version=4)
+    assert {p.name for p in paths}=={'final_solution.ipynb','kaggle_training.ipynb'}
+    notebook=nbformat.read(PROJECT_ROOT/'notebooks/final_solution.ipynb',as_version=4)
     nbformat.validate(notebook)
     source='\n'.join(c.source for c in notebook.cells if c.cell_type=='code')
     assert 'MODE = os.getenv("DIMASR_MODE", "smoke")' in source
     assert all(name in source for name in ['prepare_run','sanity_check','train_and_calibrate','evaluate_and_select','export_test'])
     assert not any(line.startswith(('class ','def ')) for line in source.splitlines())
-    for c in notebook.cells:
-        if c.cell_type=='code':
-            compile(c.source,str(paths[0]),'exec')
+    for path in paths:
+        other=nbformat.read(path,as_version=4)
+        nbformat.validate(other)
+        for c in other.cells:
+            if c.cell_type=='code':
+                compile(c.source,str(path),'exec')
